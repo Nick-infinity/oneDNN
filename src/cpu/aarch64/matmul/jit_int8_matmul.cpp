@@ -187,18 +187,16 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
             }
         }
 
-        if (get_sve_length() == 32) {
-            for (int a = 0; a < bdb; a++) {
-                for (int b = 0; b < ldb; b += 2) {
-                    if (b + 1 < ldb) {
-                        uzp1(z31.d, acc(a, b).d, acc(a, b + 1).d);
-                        uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b + 1).d);
-                        mov(acc(a, b).d, z31.d);
-                    } else {
-                        uzp1(z31.d, acc(a, b).d, acc(a, b).d);
-                        uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b).d);
-                        mov(acc(a, b).d, z31.d);
-                    }
+        for (int a = 0; a < bdb; a++) {
+            for (int b = 0; b < ldb; b += 2) {
+                if (b + 1 < ldb) {
+                    uzp1(z31.d, acc(a, b).d, acc(a, b + 1).d);
+                    uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b + 1).d);
+                    mov(acc(a, b).d, z31.d);
+                } else {
+                    uzp1(z31.d, acc(a, b).d, acc(a, b).d);
+                    uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b).d);
+                    mov(acc(a, b).d, z31.d);
                 }
             }
         }
@@ -725,6 +723,11 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
                 } else {
                     pred_st = sv_len;
                     pred_st2 = n_tail_rem_in_last_chunk - sv_len;
+                }
+                if (brg_.n_tail % brg_.n_blk == 0) {
+                    pred_ld = sv_len * brg_.dst_dt_sz;
+                } else {
+                    pred_ld = (brg_.n_tail % brg_.n_blk) * brg_.k_blk;
                 }
             }
         }
