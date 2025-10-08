@@ -187,16 +187,32 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
             }
         }
 
-        for (int a = 0; a < bdb; a++) {
-            for (int b = 0; b < ldb; b += 2) {
-                if (b + 1 < ldb) {
-                    uzp1(z31.d, acc(a, b).d, acc(a, b + 1).d);
-                    uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b + 1).d);
-                    mov(acc(a, b).d, z31.d);
-                } else {
-                    uzp1(z31.d, acc(a, b).d, acc(a, b).d);
-                    uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b).d);
-                    mov(acc(a, b).d, z31.d);
+        if (get_sve_length() == 32) {
+            for (int a = 0; a < bdb; a++) {
+                for (int b = 0; b < ldb; b += 2) {
+                    if (b + 1 < ldb) {
+                        uzp1(z31.d, acc(a, b).d, acc(a, b + 1).d);
+                        uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b + 1).d);
+                        mov(acc(a, b).d, z31.d);
+                    } else {
+                        uzp1(z31.d, acc(a, b).d, acc(a, b).d);
+                        uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b).d);
+                        mov(acc(a, b).d, z31.d);
+                    }
+                }
+            }
+        } else {
+            for (int a = 0; a < bdb; a++) {
+                for (int b = 0; b < ldb; b += 2) {
+                    if (b + 1 < ldb) {
+                        uzp1(z31.s, acc(a, b).s, acc(a, b + 1).s);
+                        uzp2(acc(a, b + 1).s, acc(a, b).s, acc(a, b + 1).s);
+                        mov(acc(a, b).s, z31.s);
+                    } else {
+                        uzp1(z31.s, acc(a, b).s, acc(a, b).s);
+                        uzp2(acc(a, b + 1).s, acc(a, b).s, acc(a, b).s);
+                        mov(acc(a, b).s, z31.s);
+                    }
                 }
             }
         }
@@ -715,15 +731,16 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
                             : (brg_.n_tail % brg_.n_blk);
                 }
             } else {
-                int n_tail_rem_in_last_chunk
-                        = (brg_.n_tail - 1) % (brg_.n_blk * 2) + 1;
-                if (n_tail_rem_in_last_chunk <= sv_len) {
-                    pred_st = n_tail_rem_in_last_chunk;
-                    pred_st2 = 0;
+                const int ldb_n = div_up(brg_.n_tail, brg_.n_blk);
+                int n_rem = 0;
+                if (ldb_n % 2 == 0) {
+                    n_rem = (brg_.n_tail - 1) % (brg_.n_blk * 2) + 1;
                 } else {
-                    pred_st = sv_len;
-                    pred_st2 = n_tail_rem_in_last_chunk - sv_len;
+                    n_rem = (brg_.n_tail - 1) % brg_.n_blk + 1;
                 }
+                pred_st = div_up(n_rem, 2);
+                pred_st2 = n_rem / 2;
+
                 if (brg_.n_tail % brg_.n_blk == 0) {
                     pred_ld = sv_len * brg_.dst_dt_sz;
                 } else {
