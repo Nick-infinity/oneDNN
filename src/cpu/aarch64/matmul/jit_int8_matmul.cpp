@@ -905,22 +905,28 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
     // Select ld_block based on N dimension and SVE vector length
     // For SVE-128: each ld_block covers 2 columns (n_blk=2)
     // For SVE-256: each ld_block covers 4 columns (n_blk=4)
+    // 
+    // Key optimization: SVE-128 should use higher ld_block to compensate for lower n_blk
+    // to achieve similar column throughput as SVE-256
     if (sve_len == 16) {
-        // SVE-128: adjust thresholds for n_blk=2
+        // SVE-128: Use higher ld_block values to approach SVE-256's column throughput
+        // With bd_block=8 (4 row pairs), max ld_block=8 uses 32 acc registers
         if (brg_.N <= 4)
-            brg_.ld_block = 2;
+            brg_.ld_block = 2;   // 4 columns
         else if (brg_.N <= 8)
-            brg_.ld_block = 4;
+            brg_.ld_block = 4;   // 8 columns
+        else if (brg_.N <= 16)
+            brg_.ld_block = 6;   // 12 columns
         else
-            brg_.ld_block = 6;
+            brg_.ld_block = 8;   // 16 columns (vs SVE-256's 24 with ld_block=6)
     } else {
         // SVE-256: original logic for n_blk=4
         if (brg_.N <= 8)
-            brg_.ld_block = 2;
+            brg_.ld_block = 2;   // 8 columns
         else if (brg_.N <= 16)
-            brg_.ld_block = 4;
+            brg_.ld_block = 4;   // 16 columns
         else
-            brg_.ld_block = 6;
+            brg_.ld_block = 6;   // 24 columns
     }
     
     m_block_sz = 32;
@@ -936,6 +942,11 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
         }
         case 6: {
             n_block_sz = (sve_len == 16) ? 12 : 24;
+            break;
+        }
+        case 8: {
+            // Only SVE-128 uses ld_block=8
+            n_block_sz = 16;  // 8 * 2 = 16 columns
             break;
         }
         default: return status::unimplemented;
@@ -974,6 +985,13 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
                 b_tag_2d = format_tag::BA12b8a;
                 b_tag_3d = format_tag::aCB12c8b;
                 b_tag_4d = format_tag::abDC12d8c;
+                break;
+            }
+            case 8: {
+                // SVE-128 with ld_block=8: 8*2=16 columns (reuses SVE-256's ld_block=4 format)
+                b_tag_2d = format_tag::BA16b8a;
+                b_tag_3d = format_tag::aCB16c8b;
+                b_tag_4d = format_tag::abDC16d8c;
                 break;
             }
             default: return status::unimplemented;
