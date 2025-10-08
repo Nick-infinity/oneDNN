@@ -930,12 +930,24 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
     brg_.sve_len = sve_len;
     brg_.n_blk = (sve_len == 16) ? 2 : 4;
     
-    // Optimize bd_block for SVE-128 to allow higher ld_block
-    // SVE-128 uses bd_block=6 (3 row pairs) instead of 8 (4 row pairs)
-    // This reduces M-direction parallelism slightly but allows processing
-    // more columns per iteration (14 vs 12 for large N)
+    // Optimize bd_block for SVE-128 based on matrix shape
+    // Trade-off analysis:
+    //   bd_block=8, ld_block=6: 8 rows × 12 cols = 96 outputs/iteration
+    //   bd_block=6, ld_block=7: 6 rows × 14 cols = 84 outputs/iteration
+    //
+    // Use bd_block=6 ONLY for wide matrices where column throughput is critical
+    // and M-dimension has sufficient parallelism
     if (sve_len == 16) {
-        brg_.bd_block = 6;  // Enables ld_block up to 7 safely
+        auto helper_tmp = matmul_helper_t(src_d, weights_d, dst_d);
+        int M_tmp = helper_tmp.M();
+        int N_tmp = helper_tmp.N();
+        
+        // Use bd_block=6 for wide matrices (N > 2*M) with sufficient M (M >= 24)
+        // This prioritizes column throughput when N-dimension is the bottleneck
+        if (N_tmp > 2 * M_tmp && M_tmp >= 24) {
+            brg_.bd_block = 6;  // Enables ld_block=7 (14 columns)
+        }
+        // Otherwise keep bd_block=8 (ld_block=6, 12 columns) for better overall throughput
     }
 
     auto is_src_any = src_d.format_kind() == format_kind::any;
@@ -973,16 +985,17 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
     // - SVE-128: ld_block=7 → 14 columns (58% of SVE-256, up from 50%)
     
     if (sve_len == 16) {
-        // SVE-128: Use bd_block=6 to allow ld_block=7
-        // This trades off M-parallelism for N-throughput
+        // SVE-128: ld_block selection depends on bd_block
+        // With bd_block=8: max ld_block=6 (12 columns)
+        // With bd_block=6: max ld_block=7 (14 columns)
         if (brg_.N <= 4)
             brg_.ld_block = 2;   // Processes 4 columns
         else if (brg_.N <= 8)
             brg_.ld_block = 4;   // Processes 8 columns  
-        else if (brg_.N <= 12)
-            brg_.ld_block = 6;   // Processes 12 columns
+        else if (brg_.N <= 12 || brg_.bd_block == 8)
+            brg_.ld_block = 6;   // Processes 12 columns (max for bd_block=8)
         else
-            brg_.ld_block = 7;   // Processes 14 columns (max safe with bd_block=6)
+            brg_.ld_block = 7;   // Processes 14 columns (only with bd_block=6)
     } else {
         // SVE-256: Use bd_block=8, max ld_block=6
         if (brg_.N <= 8)
@@ -995,9 +1008,8 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
     
     // m_block_sz: Outer blocking size for M dimension (used for parallelization)
     // For optimal work distribution, should be a multiple of bd_block
-    // SVE-256 (bd_block=8): m_block_sz=32 gives 4 bd_block iterations
-    // SVE-128 (bd_block=6): m_block_sz=24 gives 4 bd_block iterations (same as SVE-256)
-    m_block_sz = (sve_len == 16) ? 24 : 32;
+    // Target: 4 bd_block iterations for consistent behavior
+    m_block_sz = brg_.bd_block * 4;  // 32 for bd_block=8, 24 for bd_block=6
     
     // n_block_sz = ld_block * n_blk (number of columns per block)
     // n_block_sz represents the blocking size for the N dimension (number of columns
