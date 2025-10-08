@@ -220,12 +220,14 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
             int ao = 0;
             if (brg_.is_zp_b_int8) {
                 mov(reg_tmp_1, reg_zp_aux_b_buf);
-                // Calculate how many iterations needed to load all zero-points
-                // Total columns = ldb * n_blk (after accounting for pairs processed)
-                // Each iteration loads sv_len int32 values
+                // Calculate how many load iterations needed
+                // The b-loop processes pairs (b, b+1), incrementing by 2: b = 0, 2, 4, ...
+                // Each pair uses ZRegS(b/2+1), so we need ZRegS(1), ZRegS(2), ZRegS(3), ...
+                // Number of ZRegS registers needed = ldb / 2
+                // Each load iteration loads sv_len int8 values into one ZRegS register
                 int sv_len = brg_.sve_len / 4;  // 8 for SVE-256, 4 for SVE-128
-                int ilp = (brg_.is_n_tail) ? n_blks : div_up(ldb * brg_.n_blk, sv_len);
-                // Number of int8 values to load per iteration
+                int ilp = (brg_.is_n_tail) ? n_blks : (ldb / 2);
+                // Number of int8 values to load per iteration (matches sv_len)
                 int zp_load_bytes = sv_len;
                 for (int i = 0; i < ilp; i++) {
                     PReg p = (brg_.is_n_tail && i == ilp - 1) ? prd_zp_b_tl
