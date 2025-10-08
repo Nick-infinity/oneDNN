@@ -221,6 +221,10 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
             if (brg_.is_zp_b_int8) {
                 mov(reg_tmp_1, reg_zp_aux_b_buf);
                 int ilp = (brg_.is_n_tail) ? n_blks : 3;
+                // Number of int8 values to load depends on SVE vector length
+                // SVE-256: 8 int8 → unpacks to 8 int32 (32 bytes)
+                // SVE-128: 4 int8 → unpacks to 4 int32 (16 bytes)
+                int zp_load_bytes = brg_.sve_len / 4;  // 8 for SVE-256, 4 for SVE-128
                 for (int i = 0; i < ilp; i++) {
                     PReg p = (brg_.is_n_tail && i == ilp - 1) ? prd_zp_b_tl
                                                               : prd_8;
@@ -234,7 +238,7 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
                         sunpklo(ZRegS(i + 1), ZRegH(i + 1));
                         scvtf(ZRegS(i + 1), P_ALL_ONE, ZRegS(i + 1));
                     }
-                    add_imm(reg_tmp_1, reg_tmp_1, 8, X_TMP_0);
+                    add_imm(reg_tmp_1, reg_tmp_1, zp_load_bytes, X_TMP_0);
                 }
             }
             for (int a = 0; a < bdb; a++) {
