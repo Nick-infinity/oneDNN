@@ -186,19 +186,26 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
             }
         }
 
-        for (int a = 0; a < bdb; a++) {
-            for (int b = 0; b < ldb; b += 2) {
-                if (b + 1 < ldb) {
-                    uzp1(z31.d, acc(a, b).d, acc(a, b + 1).d);
-                    uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b + 1).d);
-                    mov(acc(a, b).d, z31.d);
-                } else {
-                    uzp1(z31.d, acc(a, b).d, acc(a, b).d);
-                    uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b).d);
-                    mov(acc(a, b).d, z31.d);
+        // For SVE-256, SMMLA produces interleaved results across two 128-bit segments
+        // that need to be unpacked with UZP instructions.
+        // For SVE-128, SMMLA produces results in a single 128-bit segment that are
+        // already in the correct layout, so UZP is not needed.
+        if (brg_.sve_len == 32) {
+            for (int a = 0; a < bdb; a++) {
+                for (int b = 0; b < ldb; b += 2) {
+                    if (b + 1 < ldb) {
+                        uzp1(z31.d, acc(a, b).d, acc(a, b + 1).d);
+                        uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b + 1).d);
+                        mov(acc(a, b).d, z31.d);
+                    } else {
+                        uzp1(z31.d, acc(a, b).d, acc(a, b).d);
+                        uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b).d);
+                        mov(acc(a, b).d, z31.d);
+                    }
                 }
             }
         }
+        // For SVE-128: No UZP needed, results are already correctly laid out
 
         if (brg_.zp_type_a != jit_int8_broadcast_t::none) {
             for (int b = 0; b < ldb; b += 2) {
@@ -473,7 +480,10 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
         if (k_residual_blk > 0) { zp_comp(1, bdb, ldb, is_a, is_b); }
 
         if (brg_.zp_type_b != jit_int8_broadcast_t::none && is_b == 1) {
-            uzp1(z3.d, z3.d, z4.d);
+            if (brg_.sve_len == 32) {
+                uzp1(z3.d, z3.d, z4.d);
+            }
+            // For SVE-128: z3 already has correct layout, no UZP needed
             scvtf(z3.s, P_ALL_ONE, z3.s);
             if (!brg_.is_zp_b_int8) {
                 ldr(W_TMP_0, ptr(reg_zp_val_b));
@@ -499,9 +509,12 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
             ldr(W_TMP_0, ptr(reg_zp_val_a));
             dup(z2.s, W_TMP_0);
             scvtf(z2.s, P_ALL_ONE, z2.s);
-            uzp1(acc(2, 0).d, acc(2, 0).d, acc(2, 1).d);
-            if (brg_.ld_block > 2) uzp1(acc(2, 2).d, acc(2, 2).d, acc(2, 3).d);
-            if (brg_.ld_block > 4) uzp1(acc(2, 4).d, acc(2, 4).d, acc(2, 5).d);
+            if (brg_.sve_len == 32) {
+                uzp1(acc(2, 0).d, acc(2, 0).d, acc(2, 1).d);
+                if (brg_.ld_block > 2) uzp1(acc(2, 2).d, acc(2, 2).d, acc(2, 3).d);
+                if (brg_.ld_block > 4) uzp1(acc(2, 4).d, acc(2, 4).d, acc(2, 5).d);
+            }
+            // For SVE-128: acc(2, *) already have correct layout, no UZP needed
 
             scvtf(acc(2, 0).s, P_ALL_ONE, acc(2, 0).s);
             if (brg_.ld_block > 2) scvtf(acc(2, 2).s, P_ALL_ONE, acc(2, 2).s);
@@ -675,22 +688,26 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
 
     // Configures loop bounds and predicate registers based on tail info.
     void config() {
-        int m, pred_st = 0, pred_ld = 0, sv_len = 8, pred_b = 8;
-        n_blks = div_up(brg_.n_tail, 8);
+        int m, pred_st = 0, pred_ld = 0;
+        // sv_len is the number of int32 elements in a vector (8 for SVE-256, 4 for SVE-128)
+        int sv_len = brg_.sve_len / 4;
+        int pred_b = sv_len;
+        
+        n_blks = div_up(brg_.n_tail, sv_len);
         k_full_blks = brg_.K / (brg_.k_blk * brg_.rd_block);
         m = brg_.K % (brg_.k_blk * brg_.rd_block);
         k_tail_blk = m / brg_.k_blk;
         k_residual_blk = m % brg_.k_blk;
-        ldb = (brg_.is_n_tail) ? div_up(brg_.n_tail, 4) : brg_.ld_block;
+        ldb = (brg_.is_n_tail) ? div_up(brg_.n_tail, brg_.n_blk) : brg_.ld_block;
         bdb = (brg_.is_m_tail) ? div_up(brg_.m_tail, 2) : brg_.bd_block / 2;
         rdb = (brg_.is_k_tail) ? div_up(brg_.k_tail, brg_.k_blk) : 4;
 
-        int pred_zp_b_tl = (brg_.n_tail % 8 == 0) ? 8 : brg_.n_tail % 8;
-        set_preg(prd_8.b, 8, X_TMP_0, X_TMP_1);
+        int pred_zp_b_tl = (brg_.n_tail % sv_len == 0) ? sv_len : brg_.n_tail % sv_len;
+        set_preg(prd_8.b, sv_len, X_TMP_0, X_TMP_1);
         set_preg(prd_zp_b_tl.b, pred_zp_b_tl, X_TMP_0, X_TMP_1);
 
         if (brg_.is_n_tail) {
-            pred_b = (brg_.n_tail % 8 == 0) ? sv_len : (brg_.n_tail % 8);
+            pred_b = (brg_.n_tail % sv_len == 0) ? sv_len : (brg_.n_tail % sv_len);
             if (brg_.n_tail % brg_.n_blk == 0) {
                 pred_st = (brg_.n_tail % (brg_.n_blk * 2) == 0) ? sv_len
                                                                 : sv_len / 2;
@@ -873,7 +890,11 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
     VDISPATCH_MATMUL(problem_dt_correct, VERBOSE_UNSUPPORTED_DT);
     VDISPATCH_MATMUL(no_post_ops, VERBOSE_UNSUPPORTED_ATTR);
     VDISPATCH_MATMUL(formats_ok(), VERBOSE_UNSUPPORTED_TAG);
-    VDISPATCH_MATMUL(get_sve_length() == 32, VERBOSE_UNSUPPORTED_ISA);
+    
+    const int sve_len = get_sve_length();
+    VDISPATCH_MATMUL(sve_len == 16 || sve_len == 32, VERBOSE_UNSUPPORTED_ISA);
+    brg_.sve_len = sve_len;
+    brg_.n_blk = (sve_len == 16) ? 2 : 4;
 
     auto is_src_any = src_d.format_kind() == format_kind::any;
     auto is_dst_any = dst_d.format_kind() == format_kind::any;
@@ -886,24 +907,40 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
 
     int num_threads = dnnl_get_current_num_threads();
 
-    if (brg_.N <= 8)
-        brg_.ld_block = 2;
-    else if (brg_.N <= 16)
-        brg_.ld_block = 4;
-    else
-        brg_.ld_block = 6;
+    // Select ld_block based on N dimension and SVE vector length
+    // For SVE-128: each ld_block covers 2 columns (n_blk=2)
+    // For SVE-256: each ld_block covers 4 columns (n_blk=4)
+    if (sve_len == 16) {
+        // SVE-128: adjust thresholds for n_blk=2
+        if (brg_.N <= 4)
+            brg_.ld_block = 2;
+        else if (brg_.N <= 8)
+            brg_.ld_block = 4;
+        else
+            brg_.ld_block = 6;
+    } else {
+        // SVE-256: original logic for n_blk=4
+        if (brg_.N <= 8)
+            brg_.ld_block = 2;
+        else if (brg_.N <= 16)
+            brg_.ld_block = 4;
+        else
+            brg_.ld_block = 6;
+    }
+    
     m_block_sz = 32;
+    // n_block_sz = ld_block * n_blk (number of columns per block)
     switch (brg_.ld_block) {
         case 2: {
-            n_block_sz = 16;
+            n_block_sz = (sve_len == 16) ? 4 : 8;
             break;
         }
         case 4: {
-            n_block_sz = 32;
+            n_block_sz = (sve_len == 16) ? 8 : 16;
             break;
         }
         case 6: {
-            n_block_sz = 24;
+            n_block_sz = (sve_len == 16) ? 12 : 24;
             break;
         }
         default: return status::unimplemented;
@@ -920,26 +957,55 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
     auto b_tag_3d = format_tag::abc;
     auto b_tag_4d = format_tag::abcd;
 
-    switch (brg_.ld_block) {
-        case 2: {
-            b_tag_2d = format_tag::BA8b8a;
-            b_tag_3d = format_tag::aCB8c8b;
-            b_tag_4d = format_tag::abDC8d8c;
-            break;
+    // Format tags depend on both ld_block and n_blk (which varies with SVE length)
+    // For SVE-256: n_blk=4, format is BA{ld_block*4}b8a
+    // For SVE-128: n_blk=2, format is BA{ld_block*2}b8a
+    if (sve_len == 16) {
+        // SVE-128: n_blk=2
+        switch (brg_.ld_block) {
+            case 2: {
+                b_tag_2d = format_tag::BA4b8a;
+                b_tag_3d = format_tag::aCB4c8b;
+                b_tag_4d = format_tag::abDC4d8c;
+                break;
+            }
+            case 4: {
+                b_tag_2d = format_tag::BA8b8a;
+                b_tag_3d = format_tag::aCB8c8b;
+                b_tag_4d = format_tag::abDC8d8c;
+                break;
+            }
+            case 6: {
+                b_tag_2d = format_tag::BA12b8a;
+                b_tag_3d = format_tag::aCB12c8b;
+                b_tag_4d = format_tag::abDC12d8c;
+                break;
+            }
+            default: return status::unimplemented;
         }
-        case 4: {
-            b_tag_2d = format_tag::BA16b8a;
-            b_tag_3d = format_tag::aCB16c8b;
-            b_tag_4d = format_tag::abDC16d8c;
-            break;
+    } else {
+        // SVE-256: n_blk=4
+        switch (brg_.ld_block) {
+            case 2: {
+                b_tag_2d = format_tag::BA8b8a;
+                b_tag_3d = format_tag::aCB8c8b;
+                b_tag_4d = format_tag::abDC8d8c;
+                break;
+            }
+            case 4: {
+                b_tag_2d = format_tag::BA16b8a;
+                b_tag_3d = format_tag::aCB16c8b;
+                b_tag_4d = format_tag::abDC16d8c;
+                break;
+            }
+            case 6: {
+                b_tag_2d = format_tag::BA24b8a;
+                b_tag_3d = format_tag::aCB24c8b;
+                b_tag_4d = format_tag::abDC24d8c;
+                break;
+            }
+            default: return status::unimplemented;
         }
-        case 6: {
-            b_tag_2d = format_tag::BA24b8a;
-            b_tag_3d = format_tag::aCB24c8b;
-            b_tag_4d = format_tag::abDC24d8c;
-            break;
-        }
-        default: return status::unimplemented;
     }
 
     switch (dims) {
@@ -1077,6 +1143,7 @@ status_t jit_int8_matmul_t::init(engine_t *engine) {
     d.k_blk = d1.k_blk;
     d.m_blk = d1.m_blk;
     d.n_blk = d1.n_blk;
+    d.sve_len = b1.sve_len;
 
     brg_int8_t b;
     b.M = b1.M;
@@ -1102,6 +1169,8 @@ status_t jit_int8_matmul_t::init(engine_t *engine) {
     b.is_oc_scales = b1.is_oc_scales;
     b.b_reo = b1.b_reo;
     b.ld_block = b1.ld_block;
+    b.sve_len = b1.sve_len;
+    b.n_blk = b1.n_blk;
 
     for (int z = 0; z < 2; z++)
         for (int m = 0; m < 2; m++)

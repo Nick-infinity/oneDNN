@@ -49,6 +49,7 @@ struct dyn_vals_t {
     int mtail, ktail, ntail, m_blk, k_blk, n_blk;
     int get_min_max = 0, reorder_a = 0, reorder_b = 0, cal_src = 0;
     int is_mtail = 0, is_ktail = 0;
+    int sve_len = 32;
 };
 
 /**
@@ -82,12 +83,15 @@ struct brg_int8_t {
     // align with the SVE architecture and the `mmla` instructions.
     // m_blk: Height of the micro-panel from matrix A. Set to 8.
     const int m_blk = 8;
-    // n_blk: Width of the micro-panel from matrix B. Set to 4. This corresponds
-    // to processing 4 output columns at once within a single vector register group.
-    const int n_blk = 4;
+    // n_blk: Width of the micro-panel from matrix B. Set to 4 for SVE-256,
+    // 2 for SVE-128. This corresponds to processing 4/2 output columns at once
+    // within a single vector register group.
+    int n_blk = 4;
     // k_blk: The reduction dimension (inner dimension) block size. Set to 8.
     // Data is packed into tiles of size m_blk x k_blk for A and k_blk x n_blk for B.
     const int k_blk = 8;
+    // sve_len: Detected SVE vector length in bytes (16 for SVE-128, 32 for SVE-256)
+    int sve_len = 32;
     // rd_block: Unroll factor for the loop over the K dimension within the
     // main kernel. The microkernel is called `rd_block` times. Total K processed
     // per macro-kernel call is `rd_block * k_blk`.

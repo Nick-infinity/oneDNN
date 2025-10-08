@@ -137,38 +137,64 @@ void jit_int8_matmul_utils_kernel_t::reo_B_8xN(int lp, int nt) {
     // performs a contiguous vector load (`ld1b`), it gets a `k_blk`-element
     // segment of a column of B, which is exactly what's needed for the
     // multiply-accumulate operation against the broadcasted values from matrix A.
-    zip2(ZRegB(8), ZRegB(0), ZRegB(1));
-    zip1(ZRegB(0), ZRegB(0), ZRegB(1));
-    zip2(ZRegB(10), ZRegB(2), ZRegB(3));
-    zip1(ZRegB(2), ZRegB(2), ZRegB(3));
-    zip2(ZRegB(12), ZRegB(4), ZRegB(5));
-    zip1(ZRegB(4), ZRegB(4), ZRegB(5));
-    zip2(ZRegB(14), ZRegB(6), ZRegB(7));
-    zip1(ZRegB(6), ZRegB(6), ZRegB(7));
+    //
+    // For SVE-128 (16 bytes), the packing is simpler as each vector holds
+    // only n_blk=2 columns instead of n_blk=4.
+    
+    if (dyn_.sve_len == 16) {
+        // SVE-128: Pack 8 rows × 2 columns into 16 bytes
+        // Target layout: [b00 b10 b20 b30 b40 b50 b60 b70 | b01 b11 b21 b31 b41 b51 b61 b71]
+        
+        // Step 1: Interleave bytes from pairs of rows
+        zip1(ZRegB(0), ZRegB(0), ZRegB(1));  // [b00 b10 b01 b11 ...]
+        zip1(ZRegB(2), ZRegB(2), ZRegB(3));  // [b20 b30 b21 b31 ...]
+        zip1(ZRegB(4), ZRegB(4), ZRegB(5));  // [b40 b50 b41 b51 ...]
+        zip1(ZRegB(6), ZRegB(6), ZRegB(7));  // [b60 b70 b61 b71 ...]
+        
+        // Step 2: Interleave halfwords to group 4 rows
+        zip1(ZRegH(0), ZRegH(0), ZRegH(2));  // [b00 b10 b20 b30 | b01 b11 b21 b31 ...]
+        zip1(ZRegH(4), ZRegH(4), ZRegH(6));  // [b40 b50 b60 b70 | b41 b51 b61 b71 ...]
+        
+        // Step 3: Final interleave words to get all 8 rows
+        zip1(ZRegS(0), ZRegS(0), ZRegS(4));  // [b00 b10 b20 b30 b40 b50 b60 b70 | b01 b11 b21 b31 b41 b51 b61 b71]
+        
+        // Store single vector for n_blk=2
+        str(ZReg(0), ptr(reg_aux_b, 0, MUL_VL));
+    } else {
+        // SVE-256: Pack 8 rows × 4 columns (original logic)
+        zip2(ZRegB(8), ZRegB(0), ZRegB(1));
+        zip1(ZRegB(0), ZRegB(0), ZRegB(1));
+        zip2(ZRegB(10), ZRegB(2), ZRegB(3));
+        zip1(ZRegB(2), ZRegB(2), ZRegB(3));
+        zip2(ZRegB(12), ZRegB(4), ZRegB(5));
+        zip1(ZRegB(4), ZRegB(4), ZRegB(5));
+        zip2(ZRegB(14), ZRegB(6), ZRegB(7));
+        zip1(ZRegB(6), ZRegB(6), ZRegB(7));
 
-    zip2(ZRegH(1), ZRegH(0), ZRegH(2));
-    zip1(ZRegH(0), ZRegH(0), ZRegH(2));
-    zip2(ZRegH(5), ZRegH(4), ZRegH(6));
-    zip1(ZRegH(4), ZRegH(4), ZRegH(6));
-    zip1(ZRegH(8), ZRegH(8), ZRegH(10));
-    zip1(ZRegH(12), ZRegH(12), ZRegH(14));
+        zip2(ZRegH(1), ZRegH(0), ZRegH(2));
+        zip1(ZRegH(0), ZRegH(0), ZRegH(2));
+        zip2(ZRegH(5), ZRegH(4), ZRegH(6));
+        zip1(ZRegH(4), ZRegH(4), ZRegH(6));
+        zip1(ZRegH(8), ZRegH(8), ZRegH(10));
+        zip1(ZRegH(12), ZRegH(12), ZRegH(14));
 
-    zip2(ZRegS(2), ZRegS(0), ZRegS(4));
-    zip1(ZRegS(0), ZRegS(0), ZRegS(4));
-    zip2(ZRegS(6), ZRegS(1), ZRegS(5));
-    zip1(ZRegS(1), ZRegS(1), ZRegS(5));
-    zip2(ZRegS(10), ZRegS(8), ZRegS(12));
-    zip1(ZRegS(8), ZRegS(8), ZRegS(12));
+        zip2(ZRegS(2), ZRegS(0), ZRegS(4));
+        zip1(ZRegS(0), ZRegS(0), ZRegS(4));
+        zip2(ZRegS(6), ZRegS(1), ZRegS(5));
+        zip1(ZRegS(1), ZRegS(1), ZRegS(5));
+        zip2(ZRegS(10), ZRegS(8), ZRegS(12));
+        zip1(ZRegS(8), ZRegS(8), ZRegS(12));
 
-    str(ZReg(0), ptr(reg_aux_b, 0, MUL_VL));
-    str(ZReg(2), ptr(reg_aux_b, 1, MUL_VL));
-    if (dyn_.n_blk > 8) {
-        str(ZReg(1), ptr(reg_aux_b, 2, MUL_VL));
-        str(ZReg(6), ptr(reg_aux_b, 3, MUL_VL));
-    }
-    if (dyn_.n_blk > 16) {
-        str(ZReg(8), ptr(reg_aux_b, 4, MUL_VL));
-        str(ZReg(10), ptr(reg_aux_b, 5, MUL_VL));
+        str(ZReg(0), ptr(reg_aux_b, 0, MUL_VL));
+        str(ZReg(2), ptr(reg_aux_b, 1, MUL_VL));
+        if (dyn_.n_blk > 8) {
+            str(ZReg(1), ptr(reg_aux_b, 2, MUL_VL));
+            str(ZReg(6), ptr(reg_aux_b, 3, MUL_VL));
+        }
+        if (dyn_.n_blk > 16) {
+            str(ZReg(8), ptr(reg_aux_b, 4, MUL_VL));
+            str(ZReg(10), ptr(reg_aux_b, 5, MUL_VL));
+        }
     }
 
     add_imm(reg_aux_b, reg_aux_b, dyn_.n_blk * dyn_.k_blk, X_TMP_4);
