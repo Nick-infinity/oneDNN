@@ -332,14 +332,54 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
      * accumulating the result in the C registers. It computes a block of size
      * `bdb x ldb` by iterating `rdb` times over the K dimension.
      *
-     * It relies on the data being in a specific packed format (created by the
-     * reorder kernels) to enable efficient, contiguous vector loads. The core
-     * computation is performed by the `smmla` (signed) or `ummla` (unsigned)
-     * SVE instructions.
+     * REGISTER ALLOCATION DESIGN:
+     * ============================
+     * SVE provides 32 Z-registers (Z0-Z31). These are allocated as follows:
+     * 
+     * 1. Z0: Temporary register for loading/broadcasting A data
+     * 2. Z1 to Z[ld_block]: Load B data (ldb registers)
+     * 3. Z[ld_block+1] onwards: Accumulator registers for output C
+     *    - Formula: acc(bd, ld) = ZReg(bd * ld_block + ld + ld_block + 1)
+     *    - Total accumulators: (bd_block/2) * ld_block
+     * 4. Z31 and others: Temporary registers for shuffles/conversions
      *
-     * @param rdb The unroll factor for the K dimension loop.
-     * @param bdb The block size for the M dimension.
-     * @param ldb The block size for the N dimension.
+     * CRITICAL CONSTRAINT: Register Budget
+     * =====================================
+     * Total registers needed = ld_block + (bd_block/2) * ld_block + temps
+     *                        = ld_block * (1 + bd_block/2) + temps
+     * 
+     * With bd_block=8 (fixed), bd_block/2=4:
+     *   ld_block=2: 2 + 2*4 + 3 = 13 registers ✓
+     *   ld_block=4: 4 + 4*4 + 3 = 23 registers ✓  
+     *   ld_block=6: 6 + 6*4 + 3 = 33 registers (uses all 32, tight fit) ✓
+     *   ld_block=8: 8 + 8*4 + 3 = 43 registers ✗ OVERFLOW!
+     *
+     * Therefore, maximum safe ld_block = 6 (cannot exceed without reducing bd_block).
+     *
+     * SMMLA INSTRUCTION CHARACTERISTICS:
+     * ===================================
+     * - Operates on 128-bit segments independently
+     * - Input format: 2 rows × 8 columns of int8 (16 bytes)
+     * - Output format: 2 rows × 2 columns of int32 (16 bytes), interleaved by rows
+     * - Always requires UZP (unzip) to de-interleave results
+     *
+     * SVE-256 vs SVE-128 DIFFERENCES:
+     * ================================
+     * - SVE-256: 32 bytes per register → n_blk=4 columns per SMMLA
+     * - SVE-128: 16 bytes per register → n_blk=2 columns per SMMLA
+     * - Same ld_block=6 gives: 24 vs 12 columns (50% throughput difference)
+     * - This is fundamental: cannot be overcome without reducing bd_block
+     *
+     * DATA PACKING FORMAT:
+     * ====================
+     * Matrix B is pre-packed by reorder kernels in format BA{n_block_sz}b8a:
+     * - Outer dimension: k_blk=8 (reduction dimension)
+     * - Inner dimension: n_blk (2 or 4) × ld_block columns
+     * - Layout enables contiguous vector loads in microkernel
+     *
+     * @param rdb The unroll factor for the K dimension loop (rd_block).
+     * @param bdb The block size for the M dimension (bd_block/2, typically 4).
+     * @param ldb The block size for the N dimension (ld_block, max 6).
      * @param tail Flag indicating if there are any tail cases.
      */
     void microkernel(int rdb, int bdb, int ldb, int tail) {
@@ -903,34 +943,53 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
     int num_threads = dnnl_get_current_num_threads();
 
     // Select ld_block based on N dimension and SVE vector length
-    // For SVE-128: each ld_block covers 2 columns (n_blk=2)
-    // For SVE-256: each ld_block covers 4 columns (n_blk=4)
     // 
-    // Key optimization: SVE-128 should use higher ld_block to compensate for lower n_blk
-    // to achieve similar column throughput as SVE-256
+    // REGISTER BUDGET CONSTRAINT:
+    // - Accumulator registers: (bd_block/2) * ld_block
+    // - Load B registers: ld_block  
+    // - Temp registers: ~2-3
+    // - Total available: 32 SVE Z-registers
+    // 
+    // With bd_block=8 (4 row pairs):
+    //   ld_block=6: 4*6 + 6 + 3 = 33 registers (barely fits, uses Z0-Z31)
+    //   ld_block=8: 4*8 + 8 + 3 = 43 registers (OVERFLOW - causes segfault!)
+    // 
+    // Therefore: Maximum safe ld_block = 6 for both SVE-128 and SVE-256
+    //
+    // Column throughput comparison:
+    // - SVE-256 with ld_block=6: 6 * 4 = 24 columns
+    // - SVE-128 with ld_block=6: 6 * 2 = 12 columns (50% of SVE-256)
+    //
+    // For SVE-128: n_blk=2 (each ld_block covers 2 columns)
+    // For SVE-256: n_blk=4 (each ld_block covers 4 columns)
+    
     if (sve_len == 16) {
-        // SVE-128: Use higher ld_block values to approach SVE-256's column throughput
-        // With bd_block=8 (4 row pairs), max ld_block=8 uses 32 acc registers
+        // SVE-128: Adjust thresholds for n_blk=2
         if (brg_.N <= 4)
-            brg_.ld_block = 2;   // 4 columns
+            brg_.ld_block = 2;   // Processes 4 columns
         else if (brg_.N <= 8)
-            brg_.ld_block = 4;   // 8 columns
-        else if (brg_.N <= 16)
-            brg_.ld_block = 6;   // 12 columns
+            brg_.ld_block = 4;   // Processes 8 columns  
         else
-            brg_.ld_block = 8;   // 16 columns (vs SVE-256's 24 with ld_block=6)
+            brg_.ld_block = 6;   // Processes 12 columns (max safe value)
     } else {
-        // SVE-256: original logic for n_blk=4
+        // SVE-256: Original thresholds for n_blk=4
         if (brg_.N <= 8)
-            brg_.ld_block = 2;   // 8 columns
+            brg_.ld_block = 2;   // Processes 8 columns
         else if (brg_.N <= 16)
-            brg_.ld_block = 4;   // 16 columns
+            brg_.ld_block = 4;   // Processes 16 columns
         else
-            brg_.ld_block = 6;   // 24 columns
+            brg_.ld_block = 6;   // Processes 24 columns (max safe value)
     }
     
     m_block_sz = 32;
     // n_block_sz = ld_block * n_blk (number of columns per block)
+    // n_block_sz represents the blocking size for the N dimension (number of columns
+    // processed in each outer-loop iteration).
+    //
+    // Calculation: n_block_sz = ld_block * n_blk
+    // where:
+    //   - ld_block: number of SVE registers used to load matrix B columns
+    //   - n_blk: columns per register (4 for SVE-256, 2 for SVE-128)
     switch (brg_.ld_block) {
         case 2: {
             n_block_sz = (sve_len == 16) ? 4 : 8;
@@ -942,11 +1001,6 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
         }
         case 6: {
             n_block_sz = (sve_len == 16) ? 12 : 24;
-            break;
-        }
-        case 8: {
-            // Only SVE-128 uses ld_block=8
-            n_block_sz = 16;  // 8 * 2 = 16 columns
             break;
         }
         default: return status::unimplemented;
@@ -985,13 +1039,6 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
                 b_tag_2d = format_tag::BA12b8a;
                 b_tag_3d = format_tag::aCB12c8b;
                 b_tag_4d = format_tag::abDC12d8c;
-                break;
-            }
-            case 8: {
-                // SVE-128 with ld_block=8: 8*2=16 columns (reuses SVE-256's ld_block=4 format)
-                b_tag_2d = format_tag::BA16b8a;
-                b_tag_3d = format_tag::aCB16c8b;
-                b_tag_4d = format_tag::abDC16d8c;
                 break;
             }
             default: return status::unimplemented;
