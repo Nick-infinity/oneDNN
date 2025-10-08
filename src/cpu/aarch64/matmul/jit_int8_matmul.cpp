@@ -186,26 +186,24 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
             }
         }
 
-        // For SVE-256, SMMLA produces interleaved results across two 128-bit segments
-        // that need to be unpacked with UZP instructions.
-        // For SVE-128, SMMLA produces results in a single 128-bit segment that are
-        // already in the correct layout, so UZP is not needed.
-        if (brg_.sve_len == 32) {
-            for (int a = 0; a < bdb; a++) {
-                for (int b = 0; b < ldb; b += 2) {
-                    if (b + 1 < ldb) {
-                        uzp1(z31.d, acc(a, b).d, acc(a, b + 1).d);
-                        uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b + 1).d);
-                        mov(acc(a, b).d, z31.d);
-                    } else {
-                        uzp1(z31.d, acc(a, b).d, acc(a, b).d);
-                        uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b).d);
-                        mov(acc(a, b).d, z31.d);
-                    }
+        // SMMLA always produces interleaved results (by rows) within each 128-bit segment.
+        // We need to de-interleave using UZP instructions for both SVE-128 and SVE-256.
+        // The only difference is the number of 128-bit segments in the register:
+        // - SVE-256: Two 128-bit segments (4 columns total, 2 per segment)
+        // - SVE-128: One 128-bit segment (2 columns total)
+        for (int a = 0; a < bdb; a++) {
+            for (int b = 0; b < ldb; b += 2) {
+                if (b + 1 < ldb) {
+                    uzp1(z31.d, acc(a, b).d, acc(a, b + 1).d);
+                    uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b + 1).d);
+                    mov(acc(a, b).d, z31.d);
+                } else {
+                    uzp1(z31.d, acc(a, b).d, acc(a, b).d);
+                    uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b).d);
+                    mov(acc(a, b).d, z31.d);
                 }
             }
         }
-        // For SVE-128: No UZP needed, results are already correctly laid out
 
         if (brg_.zp_type_a != jit_int8_broadcast_t::none) {
             for (int b = 0; b < ldb; b += 2) {
@@ -480,10 +478,8 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
         if (k_residual_blk > 0) { zp_comp(1, bdb, ldb, is_a, is_b); }
 
         if (brg_.zp_type_b != jit_int8_broadcast_t::none && is_b == 1) {
-            if (brg_.sve_len == 32) {
-                uzp1(z3.d, z3.d, z4.d);
-            }
-            // For SVE-128: z3 already has correct layout, no UZP needed
+            // SMMLA produces interleaved results, always need UZP
+            uzp1(z3.d, z3.d, z4.d);
             scvtf(z3.s, P_ALL_ONE, z3.s);
             if (!brg_.is_zp_b_int8) {
                 ldr(W_TMP_0, ptr(reg_zp_val_b));
@@ -509,12 +505,10 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
             ldr(W_TMP_0, ptr(reg_zp_val_a));
             dup(z2.s, W_TMP_0);
             scvtf(z2.s, P_ALL_ONE, z2.s);
-            if (brg_.sve_len == 32) {
-                uzp1(acc(2, 0).d, acc(2, 0).d, acc(2, 1).d);
-                if (brg_.ld_block > 2) uzp1(acc(2, 2).d, acc(2, 2).d, acc(2, 3).d);
-                if (brg_.ld_block > 4) uzp1(acc(2, 4).d, acc(2, 4).d, acc(2, 5).d);
-            }
-            // For SVE-128: acc(2, *) already have correct layout, no UZP needed
+            // SMMLA produces interleaved results, always need UZP
+            uzp1(acc(2, 0).d, acc(2, 0).d, acc(2, 1).d);
+            if (brg_.ld_block > 2) uzp1(acc(2, 2).d, acc(2, 2).d, acc(2, 3).d);
+            if (brg_.ld_block > 4) uzp1(acc(2, 4).d, acc(2, 4).d, acc(2, 5).d);
 
             scvtf(acc(2, 0).s, P_ALL_ONE, acc(2, 0).s);
             if (brg_.ld_block > 2) scvtf(acc(2, 2).s, P_ALL_ONE, acc(2, 2).s);
@@ -892,6 +886,7 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
     VDISPATCH_MATMUL(formats_ok(), VERBOSE_UNSUPPORTED_TAG);
     
     const int sve_len = get_sve_length();
+	printf("%d",sve_len);
     VDISPATCH_MATMUL(sve_len == 16 || sve_len == 32, VERBOSE_UNSUPPORTED_ISA);
     brg_.sve_len = sve_len;
     brg_.n_blk = (sve_len == 16) ? 2 : 4;
