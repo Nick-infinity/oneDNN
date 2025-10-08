@@ -133,6 +133,7 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
     PReg prd_b = p3;
     PReg prd_8 = p4;
     PReg prd_zp_b_tl = p5;
+    PReg prd_st2 = p6;
     XReg reg_zp_val_c = x2;
 
     XReg reg_zp_val_a = reg_scales;
@@ -186,16 +187,18 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
             }
         }
 
-        for (int a = 0; a < bdb; a++) {
-            for (int b = 0; b < ldb; b += 2) {
-                if (b + 1 < ldb) {
-                    uzp1(z31.d, acc(a, b).d, acc(a, b + 1).d);
-                    uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b + 1).d);
-                    mov(acc(a, b).d, z31.d);
-                } else {
-                    uzp1(z31.d, acc(a, b).d, acc(a, b).d);
-                    uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b).d);
-                    mov(acc(a, b).d, z31.d);
+        if (get_sve_length() == 32) {
+            for (int a = 0; a < bdb; a++) {
+                for (int b = 0; b < ldb; b += 2) {
+                    if (b + 1 < ldb) {
+                        uzp1(z31.d, acc(a, b).d, acc(a, b + 1).d);
+                        uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b + 1).d);
+                        mov(acc(a, b).d, z31.d);
+                    } else {
+                        uzp1(z31.d, acc(a, b).d, acc(a, b).d);
+                        uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b).d);
+                        mov(acc(a, b).d, z31.d);
+                    }
                 }
             }
         }
@@ -309,9 +312,19 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
                 st1w(acc(a, b).s, p, ptr(reg_tmp, vl, MUL_VL));
                 if (a >= bdb - 1 && brg_.is_m_tail) {
                     if (brg_.m_tail % 2 == 0)
-                        st1w(acc(a, b + 1).s, p, ptr(reg_tmp_1, vl, MUL_VL));
+                        st1w(acc(a, b + 1).s,
+                                (get_sve_length() == 16 && brg_.is_n_tail
+                                        && b >= ldb - 2)
+                                        ? prd_st2
+                                        : p,
+                                ptr(reg_tmp_1, vl, MUL_VL));
                 } else {
-                    st1w(acc(a, b + 1).s, p, ptr(reg_tmp_1, vl, MUL_VL));
+                    st1w(acc(a, b + 1).s,
+                            (get_sve_length() == 16 && brg_.is_n_tail
+                                    && b >= ldb - 2)
+                                    ? prd_st2
+                                    : p,
+                            ptr(reg_tmp_1, vl, MUL_VL));
                 }
             }
             add_imm(reg_tmp, reg_tmp, 2 * brg_.N * brg_.dst_dt_sz, X_TMP_0);
@@ -675,7 +688,8 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
 
     // Configures loop bounds and predicate registers based on tail info.
     void config() {
-        int m, pred_st = 0, pred_ld = 0, sv_len = 8, pred_b = 8;
+        int m, pred_st = 0, pred_ld = 0, sv_len = 4, pred_b = 8, pred_st2 = 0;
+        if (get_sve_length() == 32) sv_len = 8;
         n_blks = div_up(brg_.n_tail, 8);
         k_full_blks = brg_.K / (brg_.k_blk * brg_.rd_block);
         m = brg_.K % (brg_.k_blk * brg_.rd_block);
@@ -691,19 +705,33 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
 
         if (brg_.is_n_tail) {
             pred_b = (brg_.n_tail % 8 == 0) ? sv_len : (brg_.n_tail % 8);
-            if (brg_.n_tail % brg_.n_blk == 0) {
-                pred_st = (brg_.n_tail % (brg_.n_blk * 2) == 0) ? sv_len
-                                                                : sv_len / 2;
-                pred_ld = sv_len * brg_.dst_dt_sz;
+            if (get_sve_length() == 32) {
+                if (brg_.n_tail % brg_.n_blk == 0) {
+                    pred_st = (brg_.n_tail % (brg_.n_blk * 2) == 0) ? sv_len
+                                                                    : sv_len / 2;
+                    pred_ld = sv_len * brg_.dst_dt_sz;
+                } else {
+                    pred_ld = (brg_.n_tail % brg_.n_blk) * brg_.k_blk;
+                    pred_st = (ldb % 2 == 0)
+                            ? (sv_len / 2) + (brg_.n_tail % brg_.n_blk)
+                            : (brg_.n_tail % brg_.n_blk);
+                }
             } else {
-                pred_ld = (brg_.n_tail % brg_.n_blk) * brg_.k_blk;
-                pred_st = (ldb % 2 == 0)
-                        ? (sv_len / 2) + (brg_.n_tail % brg_.n_blk)
-                        : (brg_.n_tail % brg_.n_blk);
+                int n_tail_rem_in_last_chunk
+                        = (brg_.n_tail - 1) % (brg_.n_blk * 2) + 1;
+                if (n_tail_rem_in_last_chunk <= sv_len) {
+                    pred_st = n_tail_rem_in_last_chunk;
+                    pred_st2 = 0;
+                } else {
+                    pred_st = sv_len;
+                    pred_st2 = n_tail_rem_in_last_chunk - sv_len;
+                }
             }
         }
         set_preg(prd_ld.b, pred_ld, X_TMP_0, X_TMP_1);
         set_preg(prd_st.s, pred_st, X_TMP_0, X_TMP_1);
+        if (get_sve_length() == 16)
+            set_preg(prd_st2.s, pred_st2, X_TMP_0, X_TMP_1);
         set_preg(prd_b.s, pred_b, X_TMP_0, X_TMP_1);
     }
 
@@ -873,7 +901,7 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
     VDISPATCH_MATMUL(problem_dt_correct, VERBOSE_UNSUPPORTED_DT);
     VDISPATCH_MATMUL(no_post_ops, VERBOSE_UNSUPPORTED_ATTR);
     VDISPATCH_MATMUL(formats_ok(), VERBOSE_UNSUPPORTED_TAG);
-    VDISPATCH_MATMUL(get_sve_length() == 32, VERBOSE_UNSUPPORTED_ISA);
+    VDISPATCH_MATMUL(get_sve_length() == 16, VERBOSE_UNSUPPORTED_ISA);
 
     auto is_src_any = src_d.format_kind() == format_kind::any;
     auto is_dst_any = dst_d.format_kind() == format_kind::any;
@@ -886,12 +914,24 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
 
     int num_threads = dnnl_get_current_num_threads();
 
-    if (brg_.N <= 8)
-        brg_.ld_block = 2;
-    else if (brg_.N <= 16)
-        brg_.ld_block = 4;
-    else
-        brg_.ld_block = 6;
+    // Determine the load block size (`ld_block`) based on the N dimension.
+    // This value controls how many vector registers are used for loading from
+    // matrix B, which in turn influences the block sizes.
+    // For SVE-128, a vector register is 16 bytes wide. The product of
+    // `n_blk` (4) and `ld_block` must be <= 16. Thus, ld_block is capped at 4.
+    if (get_sve_length() == 16) {
+        if (brg_.N <= 8)
+            brg_.ld_block = 2;
+        else // N > 8
+            brg_.ld_block = 4;
+    } else {
+        if (brg_.N <= 8)
+            brg_.ld_block = 2;
+        else if (brg_.N <= 16)
+            brg_.ld_block = 4;
+        else
+            brg_.ld_block = 6;
+    }
     m_block_sz = 32;
     switch (brg_.ld_block) {
         case 2: {
