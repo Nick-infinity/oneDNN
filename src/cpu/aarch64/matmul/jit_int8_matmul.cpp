@@ -193,11 +193,11 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
                     if (b + 1 < ldb) {
                         uzp1(z31.d, acc(a, b).d, acc(a, b + 1).d);
                         uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b + 1).d);
-                        mov(acc(a, b), z31);
+                        mov(acc(a, b), P_ALL_ONE, z31);
                     } else {
                         uzp1(z31.d, acc(a, b).d, acc(a, b).d);
                         uzp2(acc(a, b + 1).d, acc(a, b).d, acc(a, b).d);
-                        mov(acc(a, b), z31);
+                        mov(acc(a, b), P_ALL_ONE, z31);
                     }
                 }
             }
@@ -207,11 +207,11 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
                     if (b + 1 < ldb) {
                         uzp1(z31.s, acc(a, b).s, acc(a, b + 1).s);
                         uzp2(acc(a, b + 1).s, acc(a, b).s, acc(a, b + 1).s);
-                        mov(acc(a, b), z31);
+                        mov(acc(a, b), P_ALL_ONE, z31);
                     } else {
                         uzp1(z31.s, acc(a, b).s, acc(a, b).s);
                         uzp2(acc(a, b + 1).s, acc(a, b).s, acc(a, b).s);
-                        mov(acc(a, b), z31);
+                        mov(acc(a, b), P_ALL_ONE, z31);
                     }
                 }
             }
