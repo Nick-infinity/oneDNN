@@ -220,11 +220,13 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
             int ao = 0;
             if (brg_.is_zp_b_int8) {
                 mov(reg_tmp_1, reg_zp_aux_b_buf);
-                int ilp = (brg_.is_n_tail) ? n_blks : 3;
-                // Number of int8 values to load depends on SVE vector length
-                // SVE-256: 8 int8 → unpacks to 8 int32 (32 bytes)
-                // SVE-128: 4 int8 → unpacks to 4 int32 (16 bytes)
-                int zp_load_bytes = brg_.sve_len / 4;  // 8 for SVE-256, 4 for SVE-128
+                // Calculate how many iterations needed to load all zero-points
+                // Total columns = ldb * n_blk (after accounting for pairs processed)
+                // Each iteration loads sv_len int32 values
+                int sv_len = brg_.sve_len / 4;  // 8 for SVE-256, 4 for SVE-128
+                int ilp = (brg_.is_n_tail) ? n_blks : div_up(ldb * brg_.n_blk, sv_len);
+                // Number of int8 values to load per iteration
+                int zp_load_bytes = sv_len;
                 for (int i = 0; i < ilp; i++) {
                     PReg p = (brg_.is_n_tail && i == ilp - 1) ? prd_zp_b_tl
                                                               : prd_8;
@@ -890,7 +892,7 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
     VDISPATCH_MATMUL(formats_ok(), VERBOSE_UNSUPPORTED_TAG);
     
     const int sve_len = get_sve_length();
-	printf("%d",sve_len);
+	// printf("%d",sve_len);
     VDISPATCH_MATMUL(sve_len == 16 || sve_len == 32, VERBOSE_UNSUPPORTED_ISA);
     brg_.sve_len = sve_len;
     brg_.n_blk = (sve_len == 16) ? 2 : 4;
