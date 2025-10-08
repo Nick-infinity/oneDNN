@@ -32,6 +32,13 @@ enum jit_int8_broadcast_t {
     per_k = 4,
 };
 
+/**
+ * @brief Holds dynamic values for reordering kernels.
+ *
+ * These values are determined at runtime and are used to configure the
+ * behavior of the JIT-generated reordering (packing) kernels for matrices
+ * A (source) and B (weights).
+ */
 struct dyn_vals_t {
     int f = 0;
     dim_t M = 0;
@@ -44,6 +51,13 @@ struct dyn_vals_t {
     int is_mtail = 0, is_ktail = 0;
 };
 
+/**
+ * @brief Parameters passed to the JIT-generated reordering kernels.
+ *
+ * This structure is populated and passed to the reordering kernels generated
+ * by `jit_int8_matmul_utils_kernel_t`. It contains pointers to source and
+ * destination buffers, loop bounds, and tail flags for the packing operation.
+ */
 struct dyn_params_t {
     const float *dyn_src;
     const int8_t *src;
@@ -53,12 +67,38 @@ struct dyn_params_t {
     int *tl, *mtl, *ntl;
 };
 
+/**
+ * @brief Configuration for the BRGeMM (Batch-Reduce GEMM) int8 kernel.
+ *
+ * This struct holds all the semi-static parameters required by the JIT kernel
+ * to generate the appropriate matmul code. It defines blocking strategies,
+ * dimension tails, and quantization parameters. An instance of this struct is
+ * created for each unique kernel configuration (e.g., with/without tails).
+ */
 struct brg_int8_t {
     int M, K, N;
-    const int m_blk = 8, n_blk = 4, k_blk = 8;
-    // rd_block represents the loop unroll factor along K dimension and bd_block represents the blocking along M dimension
+    // The m_blk, n_blk, and k_blk values define the fundamental tile sizes
+    // for data packing and processing in the microkernel. These are chosen to
+    // align with the SVE architecture and the `mmla` instructions.
+    // m_blk: Height of the micro-panel from matrix A. Set to 8.
+    const int m_blk = 8;
+    // n_blk: Width of the micro-panel from matrix B. Set to 4. This corresponds
+    // to processing 4 output columns at once within a single vector register group.
+    const int n_blk = 4;
+    // k_blk: The reduction dimension (inner dimension) block size. Set to 8.
+    // Data is packed into tiles of size m_blk x k_blk for A and k_blk x n_blk for B.
+    const int k_blk = 8;
+    // rd_block: Unroll factor for the loop over the K dimension within the
+    // main kernel. The microkernel is called `rd_block` times. Total K processed
+    // per macro-kernel call is `rd_block * k_blk`.
+    // bd_block: Blocking size for the M dimension. The microkernel processes
+    // `bd_block` / 2 = 4 pairs of rows from matrix A at a time.
     const int rd_block = 4, bd_block = 8;
-    // ld_block represents the number of vector registers used to load along the N dimension
+    // ld_block: Represents the number of SVE vector registers used to load
+    // columns from the packed matrix B. For SVE-256, each register holds 32
+    // bytes. With k_blk=8, a register can hold data for 32/8 = 4 columns (which
+    // matches n_blk). `ld_block` can be up to 6, meaning the microkernel can
+    // process up to 6 * 4 = 24 columns of the output matrix C at once.
     int ld_block = 6;
     int na, nb;
     int m_tail, n_tail, k_tail;
@@ -73,11 +113,21 @@ struct brg_int8_t {
     jit_int8_broadcast_t zp_type_b = jit_int8_broadcast_t::none;
     jit_int8_broadcast_t zp_type_c = jit_int8_broadcast_t::none;
     bool is_zp_b_int8 = false;
+    // Flag to indicate if weights need to be reordered. If false, it's assumed
+    // that weights are already in the required packed format.
     bool b_reo = true;
     data_type_t zp_b_dt;
     dim_t B;
 };
 
+/**
+ * @brief Parameters passed to the main JIT-generated matmul kernel at execution time.
+ *
+ * This structure is populated by the `execute` function and passed to the main
+ * matmul kernel. It contains pointers to all necessary data buffers (source,
+ * weights, destination, bias, scales, zero points) and runtime parameters like
+ * loop bounds for the current work item.
+ */
 struct call_params_t {
     const uint8_t *src, *wei;
     float *dst;

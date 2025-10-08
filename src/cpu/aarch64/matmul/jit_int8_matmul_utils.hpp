@@ -29,6 +29,19 @@ namespace aarch64 {
 namespace matmul {
 
 using namespace Xbyak_aarch64;
+/**
+ * @brief JIT kernel to handle data packing (reordering) for int8 matmul.
+ *
+ * This kernel is responsible for transforming the source (A) and weights (B)
+ * matrices from their original layout (e.g., plain row-major) into a packed
+ * and interleaved format. This packed format is optimized for the access
+ * patterns of the main matmul microkernel, improving cache locality and enabling
+ * efficient use of SVE vector instructions.
+ *
+ * The kernel can generate code for two distinct operations, selected at runtime:
+ * 1.  `gen_reo_a`: Packs the source matrix A.
+ * 2.  `gen_reo_b`: Packs the weights matrix B.
+ */
 struct jit_int8_matmul_utils_kernel_t : public jit_generator_t {
 
     DECLARE_CPU_JIT_AUX_FUNCTIONS(jit_int8_matmul_utils_kernel_t);

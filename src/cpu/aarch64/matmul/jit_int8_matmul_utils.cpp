@@ -51,27 +51,44 @@ using namespace nstl;
 
 using namespace data_type;
 
+/**
+ * @brief Reorders a block of matrix A (source).
+ *
+ * This function packs a small block of the source matrix A of size `lp x kt`
+ * (where `lp <= m_blk` and `kt <= k_blk`). The source data is read row by row
+ * from a plain layout and written into the destination buffer in a format
+ that is contiguous for the microkernel. If `lp < m_blk`, the remaining rows
+ * in the destination block are zero-padded.
+ *
+ * @param lp The number of rows to process (height of the block).
+ * @param kt The number of columns to process (width of the block). A value > 0
+ * indicates a tail case where predicate registers should be used for loads.
+ */
 void jit_int8_matmul_utils_kernel_t::reo_A_8x8(int lp, int kt) {
     mov(reg_tmp_1, reg_tmp);
     if (kt > 0) {
+        // K-dimension tail case: Use predicated loads to handle widths < 8.
         for (int i = 0; i < lp; i++) {
             ld1b(ZRegB(i), prd_ld, ptr(reg_tmp_1));
             add_imm(reg_tmp_1, reg_tmp_1, dyn_.K, X_TMP_0);
             st1b(ZRegB(i), prd_st, ptr(reg_dst));
             add_imm(reg_dst, reg_dst, dyn_.k_blk, X_TMP_0);
         }
+        // Zero-pad any remaining rows in the M-dimension block.
         for (int i = 0; i < dyn_.m_blk - lp; i++) {
             mov(ZRegB(i), 0);
             st1b(ZRegB(i), prd_st, ptr(reg_dst));
             add_imm(reg_dst, reg_dst, dyn_.k_blk, X_TMP_0);
         }
     } else {
+        // Main case (no K-tail): Load full 8-byte chunks.
         for (int i = 0; i < lp; i++) {
             ldr(DReg(i), ptr(reg_tmp_1));
             add_imm(reg_tmp_1, reg_tmp_1, dyn_.K, X_TMP_0);
             str(DReg(i), ptr(reg_dst));
             add_imm(reg_dst, reg_dst, dyn_.k_blk, X_TMP_0);
         }
+        // Zero-pad any remaining rows in the M-dimension block.
         for (int i = 0; i < dyn_.m_blk - lp; i++) {
             mov(ZRegB(i), 0);
             st1b(ZRegB(i), prd_st, ptr(reg_dst));
@@ -80,6 +97,21 @@ void jit_int8_matmul_utils_kernel_t::reo_A_8x8(int lp, int kt) {
     }
 }
 
+/**
+ * @brief Reorders a block of matrix B (weights).
+ *
+ * This function packs a block of the weights matrix B. It reads `lp` rows
+ * (from the K dimension) and `dyn_.n_blk` columns. The data is then
+ * interleaved using `zip` instructions. This specific interleaving pattern
+ * arranges the data so that the main matmul kernel can access it with contiguous
+ * vector loads, which is crucial for performance.
+ *
+ * The `8xN` in the name refers to the `k_blk` of 8 and the variable `n_blk`.
+ *
+ * @param lp The number of rows to process (from K dim, `lp <= k_blk`).
+ * @param nt The tail size for the N dimension. If `nt > 0`, predicated loads
+ * are used.
+ */
 void jit_int8_matmul_utils_kernel_t::reo_B_8xN(int lp, int nt) {
     auto p = (nt > 0) ? prd_p3 : prd_ld;
     mov(reg_tmp, reg_aux_a);
@@ -87,10 +119,24 @@ void jit_int8_matmul_utils_kernel_t::reo_B_8xN(int lp, int nt) {
         ld1b(ZRegB(i), p, ptr(reg_tmp));
         add_imm(reg_tmp, reg_tmp, dyn_.N, X_TMP_4);
     }
+    // Zero-pad if we are in the K-tail case.
     for (int i = lp; i < dyn_.k_blk; i++) {
         mov(ZRegB(i), 0);
     }
 
+    // Interleave bytes, then half-words, then single-precision words.
+    // This transforms the data into the packed format required by the microkernel.
+    // The goal is to arrange elements that will be multiplied together contiguously
+    // in memory.
+    //
+    // For SVE-256 (32 bytes), this sequence of `zip` instructions performs a
+    // block transpose on the `k_blk x n_blk` (e.g., 8x16 or 8x24) tile of
+    // matrix B. The `smmla` instruction in the microkernel expects data to be
+    // structured in a way that allows it to perform its matrix multiplication
+    // on small internal tiles. This packing ensures that when the microkernel
+    // performs a contiguous vector load (`ld1b`), it gets a `k_blk`-element
+    // segment of a column of B, which is exactly what's needed for the
+    // multiply-accumulate operation against the broadcasted values from matrix A.
     zip2(ZRegB(8), ZRegB(0), ZRegB(1));
     zip1(ZRegB(0), ZRegB(0), ZRegB(1));
     zip2(ZRegB(10), ZRegB(2), ZRegB(3));
@@ -130,11 +176,14 @@ void jit_int8_matmul_utils_kernel_t::reo_B_8xN(int lp, int nt) {
 
 void jit_int8_matmul_utils_kernel_t::gen_reo_a() {
 
+    // `ktl` is the tail size for the K dimension. If there's no tail,
+    // it's the full block size.
     int ktl = (dyn_.ktail) ? dyn_.ktail : dyn_.k_blk;
 
     set_preg(prd_ld.b, ktl, X_TMP_0, X_TMP_1);
     set_preg(prd_st.b, dyn_.k_blk, X_TMP_0, X_TMP_1);
 
+    // `lp` is the number of rows to process in the M dimension for the tail case.
     int lp = (dyn_.mtail) ? dyn_.mtail : dyn_.m_blk;
 
     Label m_loop, last_m, m_end, k_loop, last_k, k_end, k_loop_1, last_k_1,
@@ -152,13 +201,14 @@ void jit_int8_matmul_utils_kernel_t::gen_reo_a() {
     ldr(WReg(reg_m_loop.getIdx()), ptr(reg_min));
 
     cmp(reg_m_loop, 1);
-    b(EQ, last_m);
+    b(EQ, last_m); // If only one M-block, jump to tail handling.
     L(m_loop);
     ldr(WReg(reg_k_loop.getIdx()), ptr(reg_max));
     mov(reg_tmp, reg_src);
     cmp(reg_k_loop, 1);
-    b(EQ, last_k);
+    b(EQ, last_k); // If only one K-block, jump to tail handling.
     L(k_loop);
+    // Main loop body: process a full `m_blk x k_blk` block.
     reo_A_8x8(dyn_.m_blk, 0);
     add_imm(reg_tmp, reg_tmp, dyn_.k_blk, X_TMP_0);
     sub(reg_k_loop, reg_k_loop, 1);
@@ -169,6 +219,7 @@ void jit_int8_matmul_utils_kernel_t::gen_reo_a() {
     sub(reg_k_loop, reg_k_loop, 1);
     cmp(reg_tail, 0);
     b(EQ, k_loop);
+    // K-tail handling for the main M-loop.
     reo_A_8x8(dyn_.m_blk, 1);
     L(k_end);
     add_imm(reg_src, reg_src, dyn_.K * dyn_.m_blk, X_TMP_0);
@@ -186,6 +237,7 @@ void jit_int8_matmul_utils_kernel_t::gen_reo_a() {
     cmp(reg_k_loop, 1);
     b(EQ, last_k_1);
     L(k_loop_1);
+    // Loop body for the final M-tail block.
     reo_A_8x8(lp, 0);
     add_imm(reg_tmp, reg_tmp, dyn_.k_blk, X_TMP_0);
     sub(reg_k_loop, reg_k_loop, 1);
@@ -196,6 +248,7 @@ void jit_int8_matmul_utils_kernel_t::gen_reo_a() {
     sub(reg_k_loop, reg_k_loop, 1);
     cmp(reg_tail, 0);
     b(EQ, k_loop_1);
+    // K-tail handling for the final M-tail block.
     reo_A_8x8(lp, 1);
     L(k_end_1);
     L(m_end);
@@ -203,6 +256,7 @@ void jit_int8_matmul_utils_kernel_t::gen_reo_a() {
 
 void jit_int8_matmul_utils_kernel_t::gen_reo_b() {
 
+    // `lp` is the tail size for the K dimension.
     int lp = (dyn_.ktail > 0) ? dyn_.ktail : dyn_.k_blk;
 
     set_preg(prd_ld.b, dyn_.n_blk, X_TMP_4, X_TMP_1);
@@ -234,6 +288,7 @@ void jit_int8_matmul_utils_kernel_t::gen_reo_b() {
     cmp(reg_k_loop, 1);
     b(EQ, last_k);
     L(k_loop);
+    // Process a full `k_blk x n_blk` block.
     reo_B_8xN(dyn_.k_blk, 0);
     add_imm(reg_aux_a, reg_aux_a, dyn_.k_blk * dyn_.N, X_TMP_4);
     sub(reg_k_loop, reg_k_loop, 1);
@@ -244,6 +299,7 @@ void jit_int8_matmul_utils_kernel_t::gen_reo_b() {
     sub(reg_k_loop, reg_k_loop, 1);
     cmp(reg_tail, 0);
     b(EQ, k_loop);
+    // Handle K-tail for the main N-loop.
     reo_B_8xN(lp, 0);
     L(k_end);
     add_imm(reg_src, reg_src, dyn_.n_blk, X_TMP_4);
@@ -261,6 +317,7 @@ void jit_int8_matmul_utils_kernel_t::gen_reo_b() {
     cmp(reg_k_loop, 1);
     b(EQ, last_k_1);
     L(k_loop_1);
+    // Handle N-tail block processing.
     reo_B_8xN(dyn_.k_blk, dyn_.ntail);
     add_imm(reg_aux_a, reg_aux_a, dyn_.k_blk * dyn_.N, X_TMP_4);
     sub(reg_k_loop, reg_k_loop, 1);
@@ -271,6 +328,7 @@ void jit_int8_matmul_utils_kernel_t::gen_reo_b() {
     sub(reg_k_loop, reg_k_loop, 1);
     cmp(reg_tail, 0);
     b(EQ, k_loop_1);
+    // Handle both N-tail and K-tail case.
     reo_B_8xN(lp, dyn_.ntail);
     L(k_end_1);
     L(n_end);

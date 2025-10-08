@@ -81,6 +81,26 @@ using namespace nstl;
 
 using namespace data_type;
 
+/**
+ * @brief JIT kernel for executing int8 matrix multiplication.
+ *
+ * This class inherits from jit_generator_t and is responsible for generating
+ * the AArch64 SVE assembly code for the main matmul computation at runtime.
+ * An instance of this kernel is created for each specific configuration of
+ * tails (M, N, K) and quantization parameters (zero-points).
+ *
+ * The generated code consists of several key parts:
+ * - A `microkernel` that performs the core `M x N x K` matrix multiplication on
+ *   small, register-sized blocks of data.
+ * - Loops (`loop_k`, `loop_k_zp`) that iterate over the K dimension, calling
+ *   the microkernel and accumulating results.
+ * - A `store_regs` function that is called after the K-loop is finished. This
+ *   function applies all post-GEMM operations, including zero-point
+ *   compensation, scaling, bias addition, and finally stores the result to the
+ *   destination matrix.
+ * - Top-level loops (`han_blk`, `han_blk_zp`) that manage the iteration over
+ *   the M and N dimensions.
+ */
 struct jit_int8_matmul_kernel_t : public jit_generator_t {
 
     DECLARE_CPU_JIT_AUX_FUNCTIONS(jit_int8_matmul_kernel_t)
@@ -124,15 +144,38 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
         return jit_generator_t::operator()(p);
     }
 
+    // Helper to get a Z-register for loading B data.
     ZReg loadb(int ld) { return ZReg(ld + 1); }
+    // Helper to get a Z-register for the accumulator C.
     ZReg acc(int bd, int ld) const {
         return ZReg(bd * brg_.ld_block + ld + brg_.ld_block + 1);
     }
+    // Zero out all accumulator registers.
     void zero_regs() {
         for (int a = 0; a < brg_.bd_block / 2; a++)
             for (int b = 0; b < brg_.ld_block; b++)
                 eor(acc(a, b).d, acc(a, b).d, acc(a, b).d);
     }
+    /**
+     * @brief Applies post-GEMM operations and stores the result.
+     *
+     * This is a critical function that is executed after the K-loop has
+     * finished accumulating results in the accumulator registers. It performs
+     * the following sequence of operations:
+     *
+     * 1.  Converts the accumulated integer results (s32) to floating-point (f32).
+     * 2.  (Optional) Subtracts the zero-point compensation for matrix A.
+     * 3.  (Optional) Subtracts the zero-point compensation for matrix B.
+     * 4.  (Optional) Applies per-channel or per-tensor scales.
+     * 5.  (Optional) Adds the bias.
+     * 6.  (Optional) Applies a final destination scale.
+     * 7.  (Optional) Adds the destination zero-point.
+     * 8.  Stores the final f32 results to the destination matrix C.
+     *
+     * @param bdb The block size for the M dimension.
+     * @param ldb The block size for the N dimension.
+     * @param tail Flag indicating if there are any tail cases.
+     */
     void store_regs(int bdb, int ldb, int tail) {
         for (int a = 0; a < bdb; a++) {
             for (int b = 0; b < ldb; b++) {
@@ -276,22 +319,56 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
         }
     }
 
+    /**
+     * @brief The core matrix multiplication microkernel.
+     *
+     * This function generates SVE instructions to perform a matrix
+     * multiplication on small, register-sized blocks of matrices A and B,
+     * accumulating the result in the C registers. It computes a block of size
+     * `bdb x ldb` by iterating `rdb` times over the K dimension.
+     *
+     * It relies on the data being in a specific packed format (created by the
+     * reorder kernels) to enable efficient, contiguous vector loads. The core
+     * computation is performed by the `smmla` (signed) or `ummla` (unsigned)
+     * SVE instructions.
+     *
+     * @param rdb The unroll factor for the K dimension loop.
+     * @param bdb The block size for the M dimension.
+     * @param ldb The block size for the N dimension.
+     * @param tail Flag indicating if there are any tail cases.
+     */
     void microkernel(int rdb, int bdb, int ldb, int tail) {
         int a_off = 0, rd, ld, bd;
         mov(reg_tmp, reg_aux_b);
+        // Loop over the K dimension, unrolled by `rdb`.
         for (rd = 0; rd < rdb; rd++) {
             int ao = 0;
 
+            // Pre-load `ldb` vectors from the packed matrix B. For SVE-256,
+            // each `ld1b` loads 32 bytes. Since B is packed, these 32 bytes
+            // represent `k_blk` (8) elements for `n_blk` (4) different columns.
             for (ld = 0; ld < ldb; ld++) {
                 PReg p = (brg_.is_n_tail && ld == ldb - 1) ? prd_ld : P_ALL_ONE;
                 ld1b(loadb(ld).b, p, ptr(reg_tmp, ld, MUL_VL));
             }
+            // Loop over pairs of rows of matrix A. `bdb` is `bd_block`/2 = 4.
             for (bd = 0; bd < bdb; bd++) {
+                // Load and replicate two `int8` values from the packed matrix A.
+                // The `ld1rqb` instruction is used here to load 16 bytes. Given the
+                // packing, this corresponds to 2 rows from the A tile. These
+                // values are broadcast across the Z register to be multiplied with
+                // columns from B in an outer-product fashion.
                 add_imm(X_DEFAULT_ADDR, reg_aux_a, a_off + ao, X_TMP_0);
                 ld1rqb(z0.b, P_ALL_ONE, ptr(X_DEFAULT_ADDR));
                 ao += brg_.m_blk * 2;
 
+                // This is the core computation loop over the N dimension.
                 for (ld = 0; ld < ldb; ld++) {
+                    // Signed/Unsigned Matrix-Multiply-Accumulate.
+                    // This SVE instruction performs the fundamental GEMM operation.
+                    // It multiplies the broadcasted vector from A (`z0.b`) with
+                    // a vector from B (`loadb(ld).b`) and accumulates the result
+                    // into the corresponding accumulator register `acc(bd, ld).s`.
                     if (brg_.is_s8)
                         smmla(acc(bd, ld).s, z0.b, loadb(ld).b);
                     else if (brg_.is_u8_s8)
@@ -306,6 +383,19 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
         }
     }
 
+    /**
+     * @brief Generates the loop over the K dimension for the main computation.
+     *
+     * This function orchestrates the main GEMM computation. It initializes the
+     * accumulator registers to zero and then iterates over the K dimension of
+     * the input matrices. In each iteration, it calls the `microkernel` to
+     * perform the computation on a small block. After the loop is complete, it
+     * calls `store_regs` to apply post-processing and write the results to memory.
+     *
+     * @param bdb The block size for the M dimension.
+     * @param ldb The block size for the N dimension.
+     * @param tail Flag indicating if there are any tail cases.
+     */
     void loop_k(int bdb, int ldb, int tail) {
         zero_regs();
         mov(reg_aux_a, reg_aux_a1);
@@ -336,6 +426,21 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
         store_regs(bdb, ldb, tail);
     }
 
+    /**
+     * @brief Generates the loop over the K dimension for zero-point compensation.
+     *
+     * This function is similar to `loop_k` but is specialized for calculating
+     * the zero-point compensation values. It calls `zp_comp` instead of the
+     * main microkernel. The results are stored in temporary buffers
+     * (`zp_a_ptr`, `zp_b_ptr`) which are later used in `store_regs` to adjust
+     * the final output. This separation allows the main GEMM to proceed with
+     * pure integer arithmetic without handling zero-points in the inner loop.
+     *
+     * @param bdb The block size for the M dimension.
+     * @param ldb The block size for the N dimension.
+     * @param is_a Flag indicating if this is for A's zero-point.
+     * @param is_b Flag indicating if this is for B's zero-point.
+     */
     void loop_k_zp(int bdb, int ldb, int is_a, int is_b) {
         eor(z3.d, z3.d, z3.d);
         eor(z4.d, z4.d, z4.d);
@@ -426,6 +531,7 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
         }
     }
 
+    // Handles the main block processing loop.
     void han_blk() {
         Label ld_loop, bd_loop;
         LDR_IMM(reg_tmp, reg_param, GET_OFF(nb));
@@ -470,6 +576,7 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
         b(GT, ld_loop);
     }
 
+    // Handles the block processing loop for zero-point computations.
     void han_blk_zp() {
         Label ld_loop, bd_loop, skip_ld_loop, skip_bd_loop;
         LDR_IMM(reg_tmp, reg_param, GET_OFF(nb));
@@ -510,6 +617,21 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
         }
     }
 
+    /**
+     * @brief Computes the zero-point compensation values.
+     *
+     * This function is the microkernel for zero-point calculations. It
+     * effectively computes the sum of rows of matrix A (for B's zero-point)
+     * and the sum of columns of matrix B (for A's zero-point) and accumulates
+     * them. These sums are later multiplied by the corresponding zero-point
+     * scalar and subtracted from the final result in `store_regs`.
+     *
+     * @param rdb Unroll factor for the K dimension.
+     * @param bdb Block size for the M dimension.
+     * @param ldb Block size for the N dimension.
+     * @param is_a Flag to compute for A's zero-point.
+     * @param is_b Flag to compute for B's zero-point.
+     */
     void zp_comp(int rdb, int bdb, int ldb, int is_a, int is_b) {
 
         dup(z0.b, 1);
@@ -551,6 +673,7 @@ struct jit_int8_matmul_kernel_t : public jit_generator_t {
         }
     }
 
+    // Configures loop bounds and predicate registers based on tail info.
     void config() {
         int m, pred_st = 0, pred_ld = 0, sv_len = 8, pred_b = 8;
         n_blks = div_up(brg_.n_tail, 8);

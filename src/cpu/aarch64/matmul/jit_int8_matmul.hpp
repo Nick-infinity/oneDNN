@@ -37,6 +37,34 @@ namespace matmul {
 struct jit_int8_matmul_kernel_t;
 struct jit_int8_matmul_utils_kernel_t;
 
+/**
+ * @brief JIT-based int8 matrix multiplication primitive.
+ *
+ * This primitive implements int8 matrix multiplication using dynamically
+ * generated AArch64 SVE assembly code. It is designed for high performance on
+ * Arm architectures supporting SVE.
+ *
+ * The implementation uses a combination of techniques:
+ * 1.  **JIT Compilation**: Kernels are generated at runtime to match the exact
+ *     problem shape (M, N, K), including handling of tail cases without
+ *     runtime branching. This avoids overhead from generic code.
+ *
+ * 2.  **Data Packing (Reordering)**: Input matrices A (source) and B (weights)
+ *     are reordered into a blocked and interleaved format that is optimal for
+ *     the microkernel's access patterns. This is handled by the auxiliary
+ *     `jit_int8_matmul_utils_kernel_t`.
+ *
+ * 3.  **Microkernel**: A highly optimized inner kernel performs matrix
+ *     multiplication on small register-sized blocks using SVE instructions,
+ *     primarily `smmla` (signed matrix-multiply-accumulate).
+ *
+ * 4.  **Parallelism**: Work is distributed across threads by partitioning the
+ *     problem into smaller sub-problems.
+ *
+ * 5.  **Quantization Support**: The kernel handles various quantization schemes,
+ *     including per-tensor and per-channel scales and zero-points. It also
+ *     supports bias addition and post-GEMM scaling.
+ */
 struct jit_int8_matmul_t : public primitive_t {
     struct pd_t : public dnnl::impl::cpu::matmul::cpu_matmul_pd_t {
         using ::dnnl::impl::cpu::matmul::cpu_matmul_pd_t::cpu_matmul_pd_t;
@@ -45,6 +73,8 @@ struct jit_int8_matmul_t : public primitive_t {
 
         status_t init(engine_t *engine);
 
+        // Checks if the memory formats of source, weights, and destination are
+        // supported by this implementation.
         bool formats_ok() const {
 
             const memory_desc_wrapper src_d(src_md_);
@@ -74,6 +104,22 @@ struct jit_int8_matmul_t : public primitive_t {
 
         const dyn_vals_t &get_d() const { return dyn_; }
 
+        /**
+         * @brief Calculates an index for selecting the correct JIT kernel.
+         *
+         * This function maps a set of boolean flags (representing tail cases for
+         * M, N, K dimensions and whether it's a zero-point calculation kernel)
+         * to a unique integer index between 0 and 15. This index is then used
+         * to retrieve the appropriate pre-generated JIT kernel from the
+         * `int8_kernels_` array.
+         *
+         * @param z Zero-point calculation flag (1 if ZP, 0 otherwise).
+         * @param m M-dimension tail flag (1 if tail, 0 otherwise).
+         * @param k K-dimension tail flag (1 if tail, 0 otherwise).
+         * @param n N-dimension tail flag (1 if tail, 0 otherwise).
+         * @param b The brg_int8_t configuration struct.
+         * @return A unique kernel index, or -1 if the combination is invalid.
+         */
         int get_idx(int z, int m, int k, int n, const brg_int8_t b) const {
 
             if (b.zp_type_a == jit_int8_broadcast_t::none
@@ -103,6 +149,9 @@ struct jit_int8_matmul_t : public primitive_t {
 
 private:
     const pd_t *pd() const { return (const pd_t *)primitive_t::pd().get(); }
+    // An array to store pointers to the 16 possible JIT kernels.
+    // Each kernel corresponds to a unique combination of tail cases (M, N, K)
+    // and whether it's a normal compute kernel or a zero-point calculation kernel.
     std::unique_ptr<jit_int8_matmul_kernel_t> int8_kernels_[16];
     std::unique_ptr<jit_int8_matmul_utils_kernel_t> reo_ker_a_;
     std::unique_ptr<jit_int8_matmul_utils_kernel_t> reo_ker_b_;
