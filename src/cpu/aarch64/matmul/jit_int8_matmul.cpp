@@ -926,10 +926,17 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
     VDISPATCH_MATMUL(formats_ok(), VERBOSE_UNSUPPORTED_TAG);
     
     const int sve_len = get_sve_length();
-	printf("%d",sve_len);
     VDISPATCH_MATMUL(sve_len == 16 || sve_len == 32, VERBOSE_UNSUPPORTED_ISA);
     brg_.sve_len = sve_len;
     brg_.n_blk = (sve_len == 16) ? 2 : 4;
+    
+    // Optimize bd_block for SVE-128 to allow higher ld_block
+    // SVE-128 uses bd_block=6 (3 row pairs) instead of 8 (4 row pairs)
+    // This reduces M-direction parallelism slightly but allows processing
+    // more columns per iteration (14 vs 12 for large N)
+    if (sve_len == 16) {
+        brg_.bd_block = 6;  // Enables ld_block up to 7 safely
+    }
 
     auto is_src_any = src_d.format_kind() == format_kind::any;
     auto is_dst_any = dst_d.format_kind() == format_kind::any;
@@ -950,38 +957,48 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
     // - Temp registers: ~2-3
     // - Total available: 32 SVE Z-registers
     // 
-    // With bd_block=8 (4 row pairs):
-    //   ld_block=6: 4*6 + 6 + 3 = 33 registers (barely fits, uses Z0-Z31)
-    //   ld_block=8: 4*8 + 8 + 3 = 43 registers (OVERFLOW - causes segfault!)
-    // 
-    // Therefore: Maximum safe ld_block = 6 for both SVE-128 and SVE-256
+    // Maximum register formula: (bd_block/2 + 1) * ld_block <= 31
+    //
+    // For SVE-256 (bd_block=8):
+    //   ld_block=6: (4+1)*6 = 30 ✓  → 24 columns
+    //   ld_block=7: (4+1)*7 = 35 ✗  OVERFLOW!
+    //
+    // For SVE-128 (bd_block=6):  
+    //   ld_block=6: (3+1)*6 = 24 ✓  → 12 columns
+    //   ld_block=7: (3+1)*7 = 28 ✓  → 14 columns (17% improvement!)
+    //   ld_block=8: (3+1)*8 = 32 ✗  Too tight, risks overflow
     //
     // Column throughput comparison:
-    // - SVE-256 with ld_block=6: 6 * 4 = 24 columns
-    // - SVE-128 with ld_block=6: 6 * 2 = 12 columns (50% of SVE-256)
-    //
-    // For SVE-128: n_blk=2 (each ld_block covers 2 columns)
-    // For SVE-256: n_blk=4 (each ld_block covers 4 columns)
+    // - SVE-256: ld_block=6 → 24 columns
+    // - SVE-128: ld_block=7 → 14 columns (58% of SVE-256, up from 50%)
     
     if (sve_len == 16) {
-        // SVE-128: Adjust thresholds for n_blk=2
+        // SVE-128: Use bd_block=6 to allow ld_block=7
+        // This trades off M-parallelism for N-throughput
         if (brg_.N <= 4)
             brg_.ld_block = 2;   // Processes 4 columns
         else if (brg_.N <= 8)
             brg_.ld_block = 4;   // Processes 8 columns  
+        else if (brg_.N <= 12)
+            brg_.ld_block = 6;   // Processes 12 columns
         else
-            brg_.ld_block = 6;   // Processes 12 columns (max safe value)
+            brg_.ld_block = 7;   // Processes 14 columns (max safe with bd_block=6)
     } else {
-        // SVE-256: Original thresholds for n_blk=4
+        // SVE-256: Use bd_block=8, max ld_block=6
         if (brg_.N <= 8)
             brg_.ld_block = 2;   // Processes 8 columns
         else if (brg_.N <= 16)
             brg_.ld_block = 4;   // Processes 16 columns
         else
-            brg_.ld_block = 6;   // Processes 24 columns (max safe value)
+            brg_.ld_block = 6;   // Processes 24 columns (max safe with bd_block=8)
     }
     
-    m_block_sz = 32;
+    // m_block_sz: Outer blocking size for M dimension (used for parallelization)
+    // For optimal work distribution, should be a multiple of bd_block
+    // SVE-256 (bd_block=8): m_block_sz=32 gives 4 bd_block iterations
+    // SVE-128 (bd_block=6): m_block_sz=24 gives 4 bd_block iterations (same as SVE-256)
+    m_block_sz = (sve_len == 16) ? 24 : 32;
+    
     // n_block_sz = ld_block * n_blk (number of columns per block)
     // n_block_sz represents the blocking size for the N dimension (number of columns
     // processed in each outer-loop iteration).
@@ -1001,6 +1018,11 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
         }
         case 6: {
             n_block_sz = (sve_len == 16) ? 12 : 24;
+            break;
+        }
+        case 7: {
+            // Only SVE-128 uses ld_block=7 (with bd_block=6)
+            n_block_sz = 14;  // 7 * 2 = 14 columns
             break;
         }
         default: return status::unimplemented;
@@ -1039,6 +1061,12 @@ status_t jit_int8_matmul_t::pd_t::init(engine_t *engine) {
                 b_tag_2d = format_tag::BA12b8a;
                 b_tag_3d = format_tag::aCB12c8b;
                 b_tag_4d = format_tag::abDC12d8c;
+                break;
+            }
+            case 7: {
+                b_tag_2d = format_tag::BA14b8a;
+                b_tag_3d = format_tag::aCB14c8b;
+                b_tag_4d = format_tag::abDC14d8c;
                 break;
             }
             default: return status::unimplemented;

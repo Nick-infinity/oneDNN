@@ -94,9 +94,11 @@ struct jit_int8_matmul_t : public primitive_t {
                               format_tag::BA8b8a, format_tag::aCB8c8b,
                               format_tag::abDC8d8c,
                               // SVE-128 formats (n_blk=2)
-                              format_tag::BA12b8a, format_tag::aCB12c8b,
-                              format_tag::abDC12d8c, format_tag::BA4b8a,
-                              format_tag::aCB4c8b, format_tag::abDC4d8c)
+                              format_tag::BA14b8a, format_tag::aCB14c8b,
+                              format_tag::abDC14d8c, format_tag::BA12b8a,
+                              format_tag::aCB12c8b, format_tag::abDC12d8c,
+                              format_tag::BA4b8a, format_tag::aCB4c8b,
+                              format_tag::abDC4d8c)
                             != format_tag::undef
                     || weights_d.format_kind() == format_kind::any;
             const bool is_src = src_d.matches_one_of_tag(format_tag::ab,

@@ -96,8 +96,11 @@ struct brg_int8_t {
     // main kernel. The microkernel is called `rd_block` times. Total K processed
     // per macro-kernel call is `rd_block * k_blk`.
     // bd_block: Blocking size for the M dimension. The microkernel processes
-    // `bd_block` / 2 = 4 pairs of rows from matrix A at a time.
-    const int rd_block = 4, bd_block = 8;
+    // `bd_block` / 2 pairs of rows from matrix A at a time.
+    // For SVE-256: bd_block=8 (4 row pairs) is optimal
+    // For SVE-128: bd_block=6 (3 row pairs) allows higher ld_block
+    const int rd_block = 4;
+    int bd_block = 8;
     // ld_block: Represents the number of SVE vector registers used to load
     // columns from the packed matrix B. For SVE-256, each register holds 32
     // bytes. With k_blk=8, a register can hold data for 32/8 = 4 columns (which
